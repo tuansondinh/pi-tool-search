@@ -11,8 +11,17 @@
  *  - tool_search.execute → validate names, add to unlocked set, call setActiveTools, queue hidden retry hint
  *
  * User config (settings.json):
- *  "toolSearch": { "alwaysEnabled": ["lsp", "grep"], "showToolSearchFooterStatus": true }
+ *  "toolSearch": {
+ *    "alwaysEnabled": ["lsp", "grep"],
+ *    "showToolSearchFooterStatus": true,
+ *    "appendMode": false
+ *  }
  *  Set "showToolSearchFooterStatus": false to hide the tool-search footer status line.
+ *  Set "appendMode": true (or "mode": "append") for KV-cache-preserving mode: hidden tools
+ *  stay omitted from the top-level tools declaration via prepareLoadout.hiddenDeclarations,
+ *  tool_search returns their full JSON schemas in the tool result (appended at the end of
+ *  the conversation without mutating the system prompt or tools array), and call_tool
+ *  dispatches them via ctx.executeTool().
  */
 
 import { getAgentDir } from "@mariozechner/pi-coding-agent";
@@ -22,10 +31,12 @@ import { readFileSync } from "fs";
 import { join } from "path";
 
 const CORE_TOOLS = ["read", "write", "edit", "bash", "grep", "find"];
+const INTERNAL_TOOLS = new Set(["tool_search", "call_tool"]);
 
 interface UserConfig {
   alwaysEnabled: string[];
   showToolSearchFooterStatus: boolean;
+  appendMode: boolean;
 }
 
 function readUserConfig(): UserConfig {
@@ -37,34 +48,51 @@ function readUserConfig(): UserConfig {
         ? s.alwaysEnabled.filter((n: unknown): n is string => typeof n === "string")
         : [],
       showToolSearchFooterStatus: s.showToolSearchFooterStatus !== false && s.showFooterStatus !== false && s.showStatus !== false,
+      appendMode: s.appendMode === true || s.mode === "append",
     };
   } catch {}
-  return { alwaysEnabled: [], showToolSearchFooterStatus: true };
+  return { alwaysEnabled: [], showToolSearchFooterStatus: true, appendMode: false };
 }
 
 export default function toolSearchExtension(pi: ExtensionAPI) {
   // Compact snapshot: name + first-sentence description (≤80 chars)
   let manifest: { name: string; blurb: string }[] = [];
 
-  // Names enabled so far this session (persists across turns)
+  // Names enabled/discovered so far this session (persists across turns)
   const unlocked = new Set<string>();
 
+  // Base tools kept declared at turn 0 (frozen in appendMode)
+  const baseDeclared = new Set<string>();
+
   let showToolSearchFooterStatus = true;
+  let appendMode = false;
+  let appendSessionInitialized = false;
 
   // ── helpers ────────────────────────────────────────────────────────────────
 
   function buildManifest() {
     manifest = pi.getAllTools()
-      .filter(t => t.name !== "tool_search")
+      .filter(t => !INTERNAL_TOOLS.has(t.name))
       .map(t => ({
         name: t.name,
         blurb: (t.description ?? "").split(/[.\n]/)[0].trim().slice(0, 80),
       }));
   }
 
+  function updateFooterStatus(ctx?: { ui: { setStatus(id: string, content: string | undefined): void } }) {
+    if (!ctx) return;
+    if (showToolSearchFooterStatus) {
+      const suffix = appendMode ? " (append)" : "";
+      ctx.ui.setStatus("tool-search", `${unlocked.size} / ${manifest.length + 1} tools${suffix}`);
+    } else {
+      ctx.ui.setStatus("tool-search", undefined);
+    }
+  }
+
   function buildDescription(): string {
-    const active = manifest.filter(t => unlocked.has(t.name));
-    const hidden = manifest.filter(t => !unlocked.has(t.name));
+    const declaredSet = appendMode ? baseDeclared : unlocked;
+    const active = manifest.filter(t => declaredSet.has(t.name));
+    const hidden = manifest.filter(t => !declaredSet.has(t.name));
 
     const activeLines = active
       .map(t => `  ${t.name}: ${t.blurb}`)
@@ -75,52 +103,121 @@ export default function toolSearchExtension(pi: ExtensionAPI) {
 
     const parts: string[] = [];
 
-    parts.push(`Enable tools by name before calling them. All tools below are hidden until you enable them here.
+    if (appendMode) {
+      parts.push(`Look up full parameter schemas for hidden tools by name without mutating the tool list (KV-cache friendly).
+
+After calling tool_search, invoke any hidden tool via call_tool({ name: "<tool_name>", arguments: { ... } }) using the schema returned in the tool_search result.`);
+    } else {
+      parts.push(`Enable tools by name before calling them. All tools below are hidden until you enable them here.
 
 IMPORTANT: After calling tool_search, STOP and wait for the result. Do NOT call any newly-enabled tool in the same response as tool_search — the tool schema is fixed for the current response, so the call will fail with "Tool not found". Call tool_search alone, then invoke the unlocked tools in your next response.`);
+    }
 
     if (active.length) {
-      parts.push(`Already active (do NOT call tool_search for these):\n${activeLines}`);
+      parts.push(`Already active (call directly, do NOT call tool_search for these):\n${activeLines}`);
     }
 
     if (hidden.length) {
-      parts.push(`Available tools (hidden — enable via tool_search):\n${hiddenLines}`);
+      parts.push(
+        appendMode
+          ? `Available tools (hidden — look up via tool_search, then invoke with call_tool):\n${hiddenLines}`
+          : `Available tools (hidden — enable via tool_search):\n${hiddenLines}`,
+      );
     }
 
-    parts.push(`Pass one or more exact tool names. After enabling, call those tools directly in a SUBSEQUENT response (not the same one as tool_search).`);
+    parts.push(
+      appendMode
+        ? `Pass one or more exact tool names to retrieve their parameter schemas.`
+        : `Pass one or more exact tool names. After enabling, call those tools directly in a SUBSEQUENT response (not the same one as tool_search).`,
+    );
 
     return parts.join("\n\n");
+  }
+
+  function registerCallTool() {
+    pi.registerTool({
+      name: "call_tool",
+      label: "Call Tool",
+      description:
+        "Invoke a hidden tool by exact name after retrieving its schema via tool_search. Pass the tool's name and its arguments object.",
+      promptSnippet:
+        "Invoke a hidden tool by name with its JSON arguments after looking up its schema with tool_search.",
+      parameters: Type.Object({
+        name: Type.String({
+          description: "Exact name of the hidden tool to invoke.",
+        }),
+        arguments: Type.Optional(
+          Type.Record(Type.String(), Type.Any(), {
+            description: "Arguments object matching the tool's parameter schema.",
+          }),
+        ),
+      }),
+      async execute(_toolCallId, params, signal, onUpdate, ctx) {
+        if (INTERNAL_TOOLS.has(params.name)) {
+          throw new Error(`Cannot invoke "${params.name}" through call_tool.`);
+        }
+        const execTool = (ctx as any)?.executeTool;
+        if (typeof execTool !== "function") {
+          throw new Error(
+            "call_tool requires ExtensionToolContext.executeTool() (not available in this pi runtime). Disable toolSearch.appendMode to use setActiveTools mode.",
+          );
+        }
+        const outcome = await execTool(params.name, params.arguments ?? {}, { signal, onUpdate });
+        if (outcome?.isError) {
+          const errText = outcome.result?.content
+            ?.filter((c: any) => c?.type === "text" && typeof c.text === "string")
+            .map((c: any) => c.text)
+            .join("\n");
+          throw new Error(errText || `Tool "${params.name}" failed.`);
+        }
+        return {
+          content: outcome?.result?.content ?? [{ type: "text", text: "" }],
+          details: outcome?.result?.details ?? {},
+        };
+      },
+    });
   }
 
   function refreshActiveTools(ctx?: { ui: { setStatus(id: string, content: string | undefined): void } }) {
     showToolSearchFooterStatus = readUserConfig().showToolSearchFooterStatus;
 
+    if (appendMode) {
+      if (!appendSessionInitialized) {
+        buildManifest();
+        registerCallTool();
+        registerToolSearch();
+        const allNames = pi.getAllTools().map(t => t.name);
+        pi.setActiveTools(allNames);
+        appendSessionInitialized = true;
+      }
+      updateFooterStatus(ctx);
+      return;
+    }
+
     buildManifest();
     registerToolSearch();
     pi.setActiveTools(["tool_search", ...unlocked]);
-
-    if (!ctx) return;
-
-    if (showToolSearchFooterStatus) {
-      ctx.ui.setStatus("tool-search", `${unlocked.size} / ${manifest.length + 1} tools`);
-    } else {
-      ctx.ui.setStatus("tool-search", undefined);
-    }
+    updateFooterStatus(ctx);
   }
 
   function registerToolSearch() {
-    pi.registerTool({
+    const toolDef: any = {
       name: "tool_search",
       label: "Tool Search",
       description: buildDescription(),
-      promptSnippet: "Enable hidden tools by name. Call tool_search ALONE, then use unlocked tools in next turn. If same-response call fails, retry next turn.",
+      promptSnippet: appendMode
+        ? "Look up parameter schemas for hidden tools by name, then invoke them with call_tool."
+        : "Enable hidden tools by name. Call tool_search ALONE, then use unlocked tools in next turn. If same-response call fails, retry next turn.",
       parameters: Type.Object({
         names: Type.Array(Type.String(), {
-          description:
-            "Exact tool names to enable (from the list in this tool's description)",
+          description: appendMode
+            ? "Exact tool names to look up (from the list in this tool's description)"
+            : "Exact tool names to enable (from the list in this tool's description)",
         }),
       }),
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      async execute(_toolCallId: string, params: { names: string[] }, _signal: any, _onUpdate: any, ctx: any) {
+        const allTools = pi.getAllTools();
+        const toolByName = new Map(allTools.map(t => [t.name, t]));
         const allNames = new Set(manifest.map(t => t.name));
         const valid: string[] = [];
         const invalid: string[] = [];
@@ -129,11 +226,39 @@ IMPORTANT: After calling tool_search, STOP and wait for the result. Do NOT call 
         for (const n of params.names) {
           if (!allNames.has(n)) {
             invalid.push(n);
-          } else if (unlocked.has(n)) {
+          } else if (!appendMode && unlocked.has(n)) {
             already.push(n);
           } else {
             valid.push(n);
           }
+        }
+
+        if (appendMode) {
+          valid.forEach(n => unlocked.add(n));
+          updateFooterStatus(ctx);
+
+          const blocks: string[] = [];
+          for (const n of valid) {
+            const tool = toolByName.get(n);
+            const schema = tool?.parameters ? JSON.stringify(tool.parameters, null, 2) : "{}";
+            const desc = tool?.description ?? "";
+            blocks.push(
+              `### ${n}\n${desc}\nParameters (JSON Schema):\n\`\`\`json\n${schema}\n\`\`\``,
+            );
+          }
+
+          const parts: string[] = [];
+          if (blocks.length) {
+            parts.push(
+              `Tool schemas (invoke via call_tool({ name: "<tool_name>", arguments: { ... } })):\n\n${blocks.join("\n\n")}`,
+            );
+          }
+          if (invalid.length) parts.push(`Unknown (ignored): ${invalid.join(", ")}`);
+
+          return {
+            content: [{ type: "text", text: parts.join("\n\n") || "Nothing found." }],
+            details: { mode: "append", lookedUp: valid, unknown: invalid, active: [...unlocked] },
+          };
         }
 
         valid.forEach(n => unlocked.add(n));
@@ -164,27 +289,52 @@ IMPORTANT: After calling tool_search, STOP and wait for the result. Do NOT call 
           details: { enabled: valid, alreadyActive: already, unknown: invalid, active: [...unlocked] },
         };
       },
-    });
+    };
+
+    if (appendMode) {
+      toolDef.prepareLoadout = (loadout: { registered?: readonly { name: string }[] }) => {
+        const names = loadout?.registered
+          ? loadout.registered.map(t => t.name)
+          : manifest.map(t => t.name);
+        return {
+          hiddenDeclarations: names.filter(
+            name => !INTERNAL_TOOLS.has(name) && !baseDeclared.has(name),
+          ),
+        };
+      };
+    }
+
+    pi.registerTool(toolDef);
   }
 
   // ── lifecycle ──────────────────────────────────────────────────────────────
 
   pi.on("session_start", (_event, ctx) => {
     unlocked.clear();
+    baseDeclared.clear();
+    appendSessionInitialized = false;
 
     const config = readUserConfig();
     showToolSearchFooterStatus = config.showToolSearchFooterStatus;
-    for (const name of [...CORE_TOOLS, ...config.alwaysEnabled]) unlocked.add(name);
+    appendMode = config.appendMode;
+    for (const name of [...CORE_TOOLS, ...config.alwaysEnabled]) {
+      unlocked.add(name);
+      baseDeclared.add(name);
+    }
 
     refreshActiveTools(ctx);
 
     ctx.ui.notify(
-      `pi-tool-search: ${manifest.length} tools hidden behind tool_search`,
+      `pi-tool-search: ${manifest.length} tools hidden behind tool_search${appendMode ? " (appendMode: KV-cache safe)" : ""}`,
       "info",
     );
   });
 
   pi.on("turn_start", (_event, ctx) => {
+    if (appendMode) {
+      updateFooterStatus(ctx);
+      return;
+    }
     // Re-snapshot before every LLM call, not only fresh user prompts.
     // This keeps unlocked tools active for agent-loop continuations too.
     refreshActiveTools(ctx);

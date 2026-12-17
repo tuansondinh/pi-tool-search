@@ -57,7 +57,8 @@ Add a `toolSearch` block to `settings.json`:
 {
   "toolSearch": {
     "alwaysEnabled": ["lsp", "grep", "find"],
-    "showToolSearchFooterStatus": true
+    "showToolSearchFooterStatus": true,
+    "appendMode": true
   }
 }
 ```
@@ -66,6 +67,7 @@ Add a `toolSearch` block to `settings.json`:
 |---|---|---|
 | `alwaysEnabled` | `[]` | Tool names to pre-unlock beyond default core tools (`read`, `write`, `edit`, `bash`, `grep`, `find`) |
 | `showToolSearchFooterStatus` | `true` | Show tool-search `N / total tools` in the footer status bar |
+| `appendMode` | `false` | KV-cache-preserving mode (`"appendMode": true` or `"mode": "append"`): hides non-base tool schemas via `prepareLoadout.hiddenDeclarations`, returns requested schemas in the `tool_search` tool result (append-only, never mutating the system prompt or `tools` array), and invokes hidden tools via `call_tool` (`ctx.executeTool`). |
 
 Unknown names in `alwaysEnabled` are silently ignored until they appear in manifest. `alwaysEnabled` is read at each `session_start`, so changes take effect on next session without reinstall. `showToolSearchFooterStatus` is re-read on refresh; set it to `false` to clear/hide the tool-search footer status.
 
