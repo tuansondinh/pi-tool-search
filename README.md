@@ -8,7 +8,7 @@ Full tool schemas are expensive (~500 bytes each). With 50 tools that's ~25KB of
 
 ## How it works
 
-- **`session_start`** — snapshots all tools into compact manifest, seeds `unlocked` set with core tools enabled by default (`read`, `write`, `edit`, `bash`, `grep`, `find`)
+- **`session_start`** — snapshots all tools into compact manifest, seeds `unlocked` set with core tools enabled by default (`read`, `write`, `edit`, `bash`, `grep`, `find`, `codemode`), and keeps `codemode` plus direct MCP tools in the declaration prefix
 - **`turn_start`** — rebuilds manifest before every LLM call, re-registers `tool_search` with fresh description, re-applies active tools for agent-loop continuations too
 - **`tool_search.execute`** — validates names, adds to `unlocked` set, persists across turns, queues hidden steer hint so agent can continue without waiting for another user message
 
@@ -57,15 +57,17 @@ Add a `toolSearch` block to `settings.json`:
 {
   "toolSearch": {
     "alwaysEnabled": ["lsp", "grep", "find"],
-    "showToolSearchFooterStatus": true
+    "showToolSearchFooterStatus": true,
+    "appendMode": true
   }
 }
 ```
 
 | Key | Default | Description |
 |---|---|---|
-| `alwaysEnabled` | `[]` | Tool names to pre-unlock beyond default core tools (`read`, `write`, `edit`, `bash`, `grep`, `find`) |
+| `alwaysEnabled` | `[]` | Tool names to pre-unlock beyond default core tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `codemode`) |
 | `showToolSearchFooterStatus` | `true` | Show tool-search `N / total tools` in the footer status bar |
+| `appendMode` | `false` | KV-cache-preserving mode (`"appendMode": true` or `"mode": "append"`): hides non-base tool schemas via `prepareLoadout.hiddenDeclarations`, returns requested schemas in the `tool_search` tool result (append-only, never mutating the system prompt or `tools` array), and invokes hidden callable tools via `call_tool` (`ctx.executeTool`). `codemode` and direct MCP tools remain declared in the initial prefix. Model-only tools such as `codemode` are called directly, not through `call_tool`. |
 
 Unknown names in `alwaysEnabled` are silently ignored until they appear in manifest. `alwaysEnabled` is read at each `session_start`, so changes take effect on next session without reinstall. `showToolSearchFooterStatus` is re-read on refresh; set it to `false` to clear/hide the tool-search footer status.
 
