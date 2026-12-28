@@ -11,6 +11,7 @@ Full tool schemas are expensive (~500 bytes each). With 50 tools that's ~25KB of
 - **`session_start`** — snapshots all tools into compact manifest, seeds `unlocked` set with core tools enabled by default (`read`, `write`, `edit`, `bash`, `grep`, `find`)
 - **`turn_start`** — rebuilds manifest before every LLM call, re-registers `tool_search` with fresh description, re-applies active tools for agent-loop continuations too
 - **`tool_search.execute`** — validates names, adds to `unlocked` set, persists across turns, queues hidden steer hint so agent can continue without waiting for another user message
+- **`/tools`** — opens a searchable tool list in the TUI; press Enter on a row to toggle it. Manual selections are saved in the current session branch and restored on session/tree navigation
 
 ## What the LLM sees
 
@@ -48,6 +49,10 @@ Or configure manually in `settings.json`:
 ## Usage
 
 Once installed, all tools except core defaults (`read`, `write`, `edit`, `bash`, `grep`, `find`) are hidden behind `tool_search`. Call `tool_search` with tool names to unlock them on demand.
+
+## Tool manager
+
+Run `/tools` in Pi's TUI to open the tool list. Use the arrow keys (or type to search) to select a tool, then press **Enter** to toggle it between `enabled` and `disabled`. Core tools and `alwaysEnabled` entries are protected and shown as always enabled; internal tools are excluded. The selection is stored as a `pi-tool-search-tools` custom session entry, so it follows the current session branch. `/tools` requires TUI mode and does not take tool-name arguments.
 
 ## Configuration
 

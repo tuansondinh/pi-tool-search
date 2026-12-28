@@ -15,13 +15,20 @@
  *  Set "showToolSearchFooterStatus": false to hide the tool-search footer status line.
  */
 
-import { getAgentDir } from "@mariozechner/pi-coding-agent";
+import { getAgentDir, getSettingsListTheme } from "@mariozechner/pi-coding-agent";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { Container, SettingsList, type SettingItem } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
 import { readFileSync } from "fs";
 import { join } from "path";
 
 const CORE_TOOLS = ["read", "write", "edit", "bash", "grep", "find"];
+const INTERNAL_TOOLS = new Set(["tool_search", "call_tool"]);
+const TOOLS_CONFIG_TYPE = "pi-tool-search-tools";
+
+interface ToolsConfigState {
+  enabledTools: string[];
+}
 
 interface UserConfig {
   alwaysEnabled: string[];
@@ -50,12 +57,61 @@ export default function toolSearchExtension(pi: ExtensionAPI) {
   const unlocked = new Set<string>();
 
   let showToolSearchFooterStatus = true;
+  const alwaysEnabled = new Set<string>();
 
   // ── helpers ────────────────────────────────────────────────────────────────
 
+  function isProtectedTool(name: string) {
+    return CORE_TOOLS.includes(name) || alwaysEnabled.has(name) || INTERNAL_TOOLS.has(name);
+  }
+
+  function managedTools() {
+    return manifest.filter(tool => !isProtectedTool(tool.name));
+  }
+
+  function persistToolsConfig() {
+    const enabledTools = managedTools()
+      .filter(tool => unlocked.has(tool.name))
+      .map(tool => tool.name);
+    pi.appendEntry<ToolsConfigState>(TOOLS_CONFIG_TYPE, { enabledTools });
+  }
+
+  function restoreToolsConfig(ctx: {
+    sessionManager: { getBranch(): any[] };
+    ui: { setStatus(id: string, content: string | undefined): void };
+  }) {
+    buildManifest();
+    let savedTools: string[] | undefined;
+    for (const entry of ctx.sessionManager.getBranch()) {
+      if (entry.type === "custom" && entry.customType === TOOLS_CONFIG_TYPE) {
+        const data = entry.data as ToolsConfigState | undefined;
+        if (Array.isArray(data?.enabledTools)) savedTools = data.enabledTools;
+      }
+    }
+    if (savedTools) {
+      for (const tool of managedTools()) {
+        if (savedTools.includes(tool.name)) unlocked.add(tool.name);
+        else unlocked.delete(tool.name);
+      }
+    }
+    refreshActiveTools(ctx);
+  }
+
+  function setToolEnabled(name: string, enabled: boolean, ctx?: {
+    ui: { setStatus(id: string, content: string | undefined): void };
+  }) {
+    const tool = pi.getAllTools().find(candidate => candidate.name === name);
+    if (!tool || INTERNAL_TOOLS.has(name)) throw new Error(`Unknown or internal tool: ${name}`);
+    if (isProtectedTool(name)) throw new Error(`Tool "${name}" is protected and cannot be toggled.`);
+    if (enabled) unlocked.add(name);
+    else unlocked.delete(name);
+    refreshActiveTools(ctx);
+    persistToolsConfig();
+  }
+
   function buildManifest() {
     manifest = pi.getAllTools()
-      .filter(t => t.name !== "tool_search")
+      .filter(t => !INTERNAL_TOOLS.has(t.name))
       .map(t => ({
         name: t.name,
         blurb: (t.description ?? "").split(/[.\n]/)[0].trim().slice(0, 80),
@@ -167,6 +223,58 @@ IMPORTANT: After calling tool_search, STOP and wait for the result. Do NOT call 
     });
   }
 
+  // ── /tools command ─────────────────────────────────────────────────────────
+
+  pi.registerCommand("tools", {
+    description: "Toggle tool-search-managed tools",
+    handler: async (_args, ctx) => {
+      if (ctx.mode !== "tui") {
+        ctx.ui.notify("/tools requires TUI mode", "error");
+        return;
+      }
+
+      buildManifest();
+      const items: SettingItem[] = manifest.map(tool => {
+        const protectedTool = isProtectedTool(tool.name);
+        return {
+          id: tool.name,
+          label: tool.name,
+          description: protectedTool ? "Protected tool" : tool.blurb,
+          currentValue: protectedTool ? "always enabled" : unlocked.has(tool.name) ? "enabled" : "disabled",
+          values: protectedTool ? undefined : ["enabled", "disabled"],
+        };
+      });
+
+      await ctx.ui.custom((tui, theme, _kb, done) => {
+        const container = new Container();
+        container.addChild(new (class {
+          render(_width: number) {
+            return [theme.fg("accent", theme.bold("Tool Configuration")), ""];
+          }
+          invalidate() {}
+        })());
+        const settingsList = new SettingsList(
+          items,
+          Math.min(items.length + 2, 15),
+          getSettingsListTheme(),
+          (id, newValue) => setToolEnabled(id, newValue === "enabled", ctx),
+          () => done(undefined),
+          { enableSearch: true },
+        );
+        container.addChild(settingsList);
+        return {
+          capturesViewportInput: settingsList.capturesViewportInput,
+          render(width: number) { return container.render(width); },
+          invalidate() { container.invalidate(); },
+          handleInput(data: string) {
+            settingsList.handleInput(data);
+            tui.requestRender();
+          },
+        };
+      });
+    },
+  });
+
   // ── lifecycle ──────────────────────────────────────────────────────────────
 
   pi.on("session_start", (_event, ctx) => {
@@ -174,9 +282,11 @@ IMPORTANT: After calling tool_search, STOP and wait for the result. Do NOT call 
 
     const config = readUserConfig();
     showToolSearchFooterStatus = config.showToolSearchFooterStatus;
+    alwaysEnabled.clear();
+    config.alwaysEnabled.forEach(name => alwaysEnabled.add(name));
     for (const name of [...CORE_TOOLS, ...config.alwaysEnabled]) unlocked.add(name);
 
-    refreshActiveTools(ctx);
+    restoreToolsConfig(ctx);
 
     ctx.ui.notify(
       `pi-tool-search: ${manifest.length} tools hidden behind tool_search`,
@@ -188,6 +298,10 @@ IMPORTANT: After calling tool_search, STOP and wait for the result. Do NOT call 
     // Re-snapshot before every LLM call, not only fresh user prompts.
     // This keeps unlocked tools active for agent-loop continuations too.
     refreshActiveTools(ctx);
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
+    restoreToolsConfig(ctx);
   });
 
 }
